@@ -211,3 +211,67 @@ left join pg_am am on am.oid = c.relam
 where n.nspname = 'analytics_marts'
   and c.relkind = 'r';
 ```
+
+
+## Домашнее задание 2: Spark → MinIO
+
+Spark-пайплайн добавлен в тот же репозиторий и запускается отдельным Compose-проектом
+`de_spark`. Стенд dbt из `compose.yaml` сохранён. Новый стенд использует собственные
+PostgreSQL, MinIO и Spark Standalone; открыты только локальные порты MinIO
+`127.0.0.1:19000` (API) и `127.0.0.1:19001` (консоль).
+
+```bash
+docker compose -f compose.spark.yaml build
+docker compose -f compose.spark.yaml up -d
+
+# Все снимки, затем полный пайплайн и проверки за две даты, каждую дважды.
+docker compose -f compose.spark.yaml exec -T ubuntu-vm \
+  bash spark_check/runner.sh
+
+# Одна дата после первоначальной загрузки справочников.
+docker compose -f compose.spark.yaml exec -T ubuntu-vm \
+  bash spark_check/run_check.sh --load-date 2026-03-05
+
+# Отдельная загрузка.
+docker compose -f compose.spark.yaml exec -T ubuntu-vm \
+  bash spark/raw/orders/orders.sh --load-date 2026-03-05
+```
+
+Рабочий каталог внутри `ubuntu-vm`: `/home/student/study/store_hse`.
+Названия каталогов и пары `.py`/`.sh` соответствуют заданию. Общие настройки и
+функции находятся в `spark/common.py`, параметры `spark-submit` — в `spark/submit.sh`.
+Все задания запускаются в Standalone client mode: один executor, один core,
+executor/driver по 1g, dynamic allocation выключен. Версии Spark и JDBC/S3 JAR
+зафиксированы в `spark/runtime/Dockerfile`. MinIO собирается из официального
+репозитория с тегом `RELEASE.2025-04-22T22-12-26Z`.
+
+`customers`, `products`, `product_categories`, `order_items` загружаются полными
+снимками без партиционирования. У `order_items` отсутствует временная колонка для
+инкремента. `orders`, `payments`, `events` при пустом приёмнике загружаются полностью,
+далее — за полуоткрытое окно `[load_date - 3 дня; load_date)`. JDBC-фильтр выполняет
+PostgreSQL. Платежи с `paid_at IS NULL` включаются при каждом запуске и попадают в
+`paid_dt=__HIVE_DEFAULT_PARTITION__`. Время сессии — UTC.
+
+Начиная со staging, источники читаются с фильтром по колонке партиционирования.
+Запись использует `overwrite` и `partitionBy` при `partitionOverwriteMode=dynamic`:
+партиции вне окна сохраняются. Дополнительно удаляются только партиции внутри окна,
+для которых больше нет строк, и опустевшая NULL-партиция платежей. Это устраняет
+устаревшие данные, которые сам dynamic overwrite удалить не способен. Пайплайн
+рассчитан на последовательные запуски; параллельные записи в одну таблицу не поддерживаются.
+
+`intermediate` воспроизводит SQL задания: LEFT JOIN заказов и агрегатов платежей,
+нули вместо отсутствующих сумм/счётчиков, NULL для `first_paid_at`. В витрину попадают
+только нетестовые заказы. Фильтрация платежей соответствует окну из задания; это
+не расчёт полной истории платежей заказа за пределами окна.
+
+`spark_check/check.py` сравнивает мультимножества строк с независимыми запросами
+PostgreSQL через `exceptAll`, проверяет ключи, число колонок и типы. До запуска
+снимаются метаданные файлов вне окна; после запуска проверяется их неизменность.
+`runner.sh` сначала проверяет граничные случаи на временном S3-префиксе
+(очистка pending, пустое окно, пустой приёмник), затем повторяет каждую дату дважды. JSONL-журнал `spark_check/checks.log`
+содержит `run_id` и `load_date`; журнал, снимки проверки и Python-кеши исключены из Git.
+
+Встроенные пароли предназначены для изолированного учебного стенда. Для подключения
+к другому стенду доступны переменные `JDBC_URL`, `PG_USER`, `PG_PASSWORD`,
+`S3_ENDPOINT`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_BUCKET`, `SPARK_MASTER` и
+`SPARK_DRIVER_HOST` (передаются в окружение `ubuntu-vm`).

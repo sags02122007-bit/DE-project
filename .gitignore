@@ -4,3 +4,12 @@ logs/
 .venv/
 .DS_Store
 .user.yml
+
+# Spark runtime artifacts and check logs
+__pycache__/
+*.pyc
+checks.log
+spark-warehouse/
+.sparkStaging/
+.spark-checks/
+.env
